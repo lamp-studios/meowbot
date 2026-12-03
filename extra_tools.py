@@ -1,20 +1,27 @@
 """Small lookup tools for the chat model: a calculator, currency conversion, dictionaries,
-arXiv and song lyrics.
+arXiv, song lyrics and reverse image search. Also the Black Tier free-offer scraper behind
+/blacktier.
 
-Everything here is keyless. The network ones go through ai_tools' public-only session, and
-every tool returns a plain string the model can read (errors included), never raises.
+Everything here is keyless, except the optional reverse image backends (SERPAPI_API_KEY,
+SAUCENAO_API_KEY). The network ones go through ai_tools' public-only session, and every
+tool returns a plain string the model can read (errors included), never raises.
 
 The docstrings are the tool descriptions the model reads, so they say WHEN to use the tool.
 """
 import ast
+import asyncio
 import json
 import math
 import operator
+import os
 import re
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-from ai_tools import ToolError, _clip, get_json, http_session, safe_get
+from bs4 import BeautifulSoup
+
+from ai_tools import ToolError, _check_url, _clip, get_json, http_session, safe_get
 
 # ---------- calculator ----------
 # a whitelist AST walker instead of eval(): only numbers, arithmetic and the math functions
@@ -404,3 +411,269 @@ async def lyrics(song: str, artist: str = ""):
               if (r.get("trackName"), r.get("artistName")) != (best.get("trackName"), best.get("artistName"))]
     tail = ("\n\n(other matches: " + "; ".join(dict.fromkeys(others)) + ")") if others else ""
     return f"{header}\n\n{_clip(text, LYRICS_MAX_CHARS)}{tail}"
+
+
+# ---------- reverse image search ----------
+# there is no keyless general-purpose reverse image api: google lens, yandex and bing only
+# have web pages, tinEye's api is paid, and iqdb.org / danbooru's iqdb turn bots away. so the
+# real lookups are optional free-tier serp apis (SerpApi, SearchApi.io) and saucenao, each
+# behind its own key, trace.moe covers anime screenshots for free, and every result also
+# carries the four search engine links so the user can click through themselves
+SERPAPI_URL = "https://serpapi.com/search.json"
+SEARCHAPI_URL = "https://www.searchapi.io/api/v1/search"
+SAUCENAO_URL = "https://saucenao.com/search.php"
+TRACEMOE_URL = "https://api.trace.moe/search"
+REVERSE_MAX_MATCHES = 8
+SAUCENAO_MIN_SIMILARITY = 70.0    # percent, below this it's usually a different picture
+TRACEMOE_MIN_SIMILARITY = 0.9     # trace.moe always answers, even for photos of mountains
+
+
+def reverse_search_links(url):
+    """Pages where a person can run the reverse search themselves."""
+    quoted = urllib.parse.quote(url, safe="")
+    return {
+        "Google Lens": f"https://lens.google.com/uploadbyurl?url={quoted}",
+        "Yandex": f"https://yandex.com/images/search?rpt=imageview&url={quoted}",
+        "Bing": f"https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:{quoted}",
+        "TinEye": f"https://tineye.com/search?url={quoted}",
+    }
+
+
+async def _fetch_json(session, url, params):
+    """GET json and hand back the body even on an error status, since these apis explain
+    their errors (bad key, out of searches) in the json itself."""
+    _, status, _, body = await safe_get(session, url, params=params)
+    try:
+        return status, json.loads(body)
+    except ValueError:
+        return status, None
+
+
+def _serp_lines(data):
+    """Readable matches out of a serp api response. SerpApi and SearchApi.io shape their
+    google lens and reverse image results the same way, so one parser covers all of them."""
+    lines = []
+    graph = data.get("knowledge_graph") or []
+    for entry in graph if isinstance(graph, list) else [graph]:
+        title = entry.get("title") if isinstance(entry, dict) else None
+        if title:
+            subtitle = f" ({entry['subtitle']})" if entry.get("subtitle") else ""
+            lines.append(f"- identified as: {title}{subtitle}")
+    guess = (data.get("search_information") or {}).get("query_displayed")
+    if guess:
+        lines.append(f"- google's best guess: {guess}")
+    matches = data.get("visual_matches") or data.get("image_results") or []
+    for match in matches[:REVERSE_MAX_MATCHES]:
+        title, link = match.get("title"), match.get("link")
+        if title and link:
+            source = match.get("source") or match.get("displayed_link")
+            lines.append(f"- {_clip(title, 120)}{f' [{source}]' if source else ''} <{link}>")
+    related = [r.get("query") for r in (data.get("related_content") or [])[:5]
+               if isinstance(r, dict) and r.get("query")]
+    if related:
+        lines.append("- related searches: " + ", ".join(related))
+    return lines
+
+
+# tried in order until one finds something, so the free quotas only get spent when needed.
+# each entry: (name, api url, key env var, params builder)
+GOOGLE_CHAIN = [
+    ("Google Lens (SerpApi)", SERPAPI_URL, "SERPAPI_API_KEY",
+     lambda url: {"engine": "google_lens", "url": url}),
+    ("Google Lens (SearchApi)", SEARCHAPI_URL, "SEARCHAPI_API_KEY",
+     lambda url: {"engine": "google_lens", "url": url}),
+    ("Google reverse image (SerpApi)", SERPAPI_URL, "SERPAPI_API_KEY",
+     lambda url: {"engine": "google_reverse_image", "image_url": url}),
+]
+
+
+def google_chain_available():
+    return [step for step in GOOGLE_CHAIN if os.getenv(step[2])]
+
+
+async def _google(session, url):
+    """Walk GOOGLE_CHAIN. Returns (name of the backend that answered, lines) and raises
+    ToolError with every step's problem if none found anything."""
+    problems = []
+    for name, api, key_var, build in google_chain_available():
+        try:
+            status, data = await _fetch_json(session, api, {**build(url), "api_key": os.getenv(key_var)})
+        except ToolError as e:
+            problems.append(f"{name}: {e}")
+            continue
+        except Exception as e:
+            # type only: the request url carries the api key and some errors quote it
+            print(f"[reverse image] {name} failed: {type(e).__name__}")
+            problems.append(f"{name} couldn't be reached")
+            continue
+        if not isinstance(data, dict):
+            problems.append(f"{name} returned http {status}")
+            continue
+        if data.get("error"):
+            problems.append(f"{name}: {_clip(str(data['error']), 150)}")
+            continue
+        lines = _serp_lines(data)
+        if lines:
+            return name, lines
+    raise ToolError("; ".join(problems) if problems else "")
+
+
+async def _saucenao(session, url, key):
+    params = {"output_type": 2, "numres": 5, "db": 999, "api_key": key, "url": url}
+    status, data = await _fetch_json(session, SAUCENAO_URL, params)
+    if not isinstance(data, dict) or "results" not in data:
+        message = (data or {}).get("header", {}).get("message") if isinstance(data, dict) else None
+        raise ToolError(f"saucenao: {_clip(str(message), 150)}" if message else f"saucenao returned http {status}")
+    lines = []
+    for result in data["results"]:
+        header, info = result.get("header", {}), result.get("data", {})
+        try:
+            similarity = float(header.get("similarity", 0))
+        except ValueError:
+            continue
+        if similarity < SAUCENAO_MIN_SIMILARITY:
+            continue
+        title = info.get("title") or info.get("source") or header.get("index_name", "match")
+        author = info.get("member_name") or info.get("author_name") or info.get("creator")
+        if isinstance(author, list):
+            author = ", ".join(map(str, author))
+        links = info.get("ext_urls") or []
+        line = f"- {_clip(str(title), 120)} ({similarity:.0f}% match"
+        line += f", by {_clip(str(author), 60)})" if author else ")"
+        if links:
+            line += f" <{links[0]}>"
+        lines.append(line)
+    return lines
+
+
+async def _trace_moe(session, url):
+    status, data = await _fetch_json(session, TRACEMOE_URL, {"anilistInfo": "", "url": url})
+    if not isinstance(data, dict) or data.get("error"):
+        raise ToolError(f"trace.moe: {(data or {}).get('error') or f'http {status}'}")
+    lines, seen = [], set()
+    for result in (data.get("result") or [])[:5]:
+        if result.get("similarity", 0) < TRACEMOE_MIN_SIMILARITY:
+            continue
+        titles = (result.get("anilist") or {}).get("title") or {}
+        name = titles.get("english") or titles.get("romaji") or result.get("filename") or "unknown anime"
+        if (name, result.get("episode")) in seen:   # neighbouring frames of the same scene
+            continue
+        seen.add((name, result.get("episode")))
+        episode = f", episode {result['episode']}" if result.get("episode") else ""
+        at = result.get("from")
+        when = f" at {int(at) // 60}:{int(at) % 60:02d}" if isinstance(at, (int, float)) else ""
+        lines.append(f"- anime: {name}{episode}{when} ({result['similarity'] * 100:.0f}% match)")
+    return lines
+
+
+async def reverse_image_lookup(url):
+    """Run every available reverse image backend on a public image url and return a
+    readable summary, always ending with links the user can open themselves."""
+    _check_url(url)
+
+    async def named(name, coro):
+        return name, await coro
+
+    async def google(session):
+        return await _google(session, url)   # names itself after whichever step answered
+
+    # each backend returns (display name, lines). they run in parallel, the google chain
+    # walks its own steps in order inside
+    backends = []
+    if google_chain_available():
+        backends.append(("Google", google))
+    if os.getenv("SAUCENAO_API_KEY"):
+        backends.append(("SauceNAO", lambda s: named("SauceNAO", _saucenao(s, url, os.getenv("SAUCENAO_API_KEY")))))
+    backends.append(("trace.moe", lambda s: named("trace.moe", _trace_moe(s, url))))
+
+    sections, failures = [], []
+    async with http_session(headers={"User-Agent": "MeowBot/1.0 (discord bot)"}) as session:
+        results = await asyncio.gather(*(run(session) for _, run in backends), return_exceptions=True)
+    for (name, _), result in zip(backends, results):
+        if name == "trace.moe" and isinstance(result, Exception):
+            # it only knows anime and often can't fetch ordinary hosts, so its errors are noise
+            print(f"[reverse image] {result}")
+        elif isinstance(result, ToolError):
+            if str(result):
+                failures.append(str(result))
+        elif isinstance(result, Exception):
+            # type only: the request url carries the api key and some errors quote it
+            print(f"[reverse image] {name} failed: {type(result).__name__}")
+            failures.append(f"{name} couldn't be reached")
+        elif result[1]:
+            sections.append(f"{result[0]}:\n" + "\n".join(result[1]))
+
+    links = "\n".join(f"- {name}: <{link}>" for name, link in reverse_search_links(url).items())
+    if sections:
+        text = "\n\n".join(sections)
+    else:
+        text = "no matches found automatically"
+        if not google_chain_available():
+            text += (" (only the anime search is set up, general photo search needs the bot owner"
+                     " to add a SerpApi or SearchApi key)")
+    if failures:
+        text += "\n\n(" + "; ".join(failures) + ")"
+    return f"{text}\n\nsearch it yourself:\n{links}"
+
+
+# ---------- Black Tier free offers (free.blep.wtf, used by /blacktier) ----------
+# the site has no working json endpoint (its /api/cli 500s), but the page is server
+# rendered: every offer is an <article> in the ledger with vendor, plan, catch, amount and
+# a status (Forever / Window / Trial). parsing those is the stable part of the markup
+BLACKTIER_URL = "https://free.blep.wtf/"
+BLACKTIER_CACHE_SECONDS = 15 * 60   # the list updates about once a day
+_blacktier_cache = {"time": 0.0, "data": None}
+
+
+def _text(tag):
+    return tag.get_text(" ", strip=True) if tag else ""
+
+
+def parse_blacktier(raw_html):
+    """Offers and the list date out of the Black Tier page. Raises ToolError if none parse."""
+    soup = BeautifulSoup(raw_html, "html.parser")
+    offers = []
+    for article in soup.select(".ledger article"):
+        button = article.find("button")
+        if not button:
+            continue
+        columns = button.find_all("span", recursive=False)
+        if len(columns) < 2:
+            continue
+        left, right = columns[0], columns[-1]
+        vendor = _text(left.select_one(".font-semibold"))
+        plan = _text(left.select_one(".text-muted")).lstrip("· ").strip()
+        catch = _text(left.select_one(".catch-note")).lstrip("→ ").strip()
+        amount = _text(right.select_one(".font-mono"))
+        status = _text(right.find_all("span", recursive=False)[-1]) if right.find_all("span", recursive=False) else ""
+        if vendor:
+            offers.append({"vendor": vendor, "plan": plan, "catch": catch,
+                           "amount": amount, "status": status})
+    if not offers:
+        raise ToolError("couldn't read any offers, the page layout probably changed")
+    header = soup.find("header")
+    stamp = ""
+    if header:
+        match = re.search(r"Standing list\s+(.+)", _text(header.select_one("p.font-mono")))
+        stamp = match.group(1).strip() if match else ""
+    return {"offers": offers, "updated": stamp}
+
+
+async def blacktier_offers():
+    """The current Black Tier offer list, cached for a few minutes. Raises ToolError."""
+    cached = _blacktier_cache["data"]
+    if cached and time.monotonic() - _blacktier_cache["time"] < BLACKTIER_CACHE_SECONDS:
+        return cached
+    try:
+        async with http_session(headers={"User-Agent": "MeowBot/1.0 (discord bot)"}) as session:
+            _, status, _, body = await safe_get(session, BLACKTIER_URL)
+    except ToolError:
+        raise
+    except Exception as e:
+        print(f"[blacktier] {type(e).__name__}: {e}")
+        raise ToolError("couldn't reach free.blep.wtf")
+    if status != 200:
+        raise ToolError(f"free.blep.wtf answered http {status}")
+    data = parse_blacktier(body.decode("utf-8", "replace"))
+    _blacktier_cache.update(time=time.monotonic(), data=data)
+    return data

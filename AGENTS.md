@@ -42,7 +42,7 @@ uv run python scripts/check_search.py "query"   # which search backends work fro
 |---|---|
 | `main.py` | The bot: config constants, system prompts, Discord events and slash commands, the image/video generation backends, `ToolRun`, Discord-side tools (polls, reactions), the **tool registry**, `chat_with_tools`, `StatusLine`, reply delivery and message splitting, TTS, voice listening glue, persistent-memory glue. |
 | `ai_tools.py` | Network tools: SSRF-safe fetching (`http_session`, `safe_get`, `get_json`), the web search fallback chain, `fetch_page`, news (Google News RSS / Hacker News), Stack Overflow, wikis (Wikipedia / Arch / Alpine), translate, time, weather (Open-Meteo), sports (ESPN), BM25 document search over `extra_stuff/`, image download/prep. |
-| `extra_tools.py` | Keyless lookups: `calculator` (whitelisted AST, no `eval`), `currency_convert` (Frankfurter / ECB), `dictionary` (dictionaryapi.dev + Urban Dictionary), `arxiv_search`, `lyrics` (lrclib). |
+| `extra_tools.py` | Keyless lookups: `calculator` (whitelisted AST, no `eval`), `currency_convert` (Frankfurter / ECB), `dictionary` (dictionaryapi.dev + Urban Dictionary), `arxiv_search`, `lyrics` (lrclib), `reverse_image_lookup` (backend of the `reverse_image_search` tool), and `blacktier_offers` (scrapes free.blep.wtf for `/blacktier`). |
 | `github_tools.py` | GitHub search / repo / file / user tools via the REST API (`GITHUB_TOKEN` optional). Validates owner/name/path segments. |
 | `skills.py` + `skills/<name>/SKILL.md` | Skill library. Skills are injected when their triggers match the prompt, or loaded by the model through the `use_skill` tool. |
 | `server_config.py` | SQLite (`server_config.db`) per-server settings from `/public_server`: disabled commands/features and channel rules. Cached in memory, defaults to everything on everywhere. |
@@ -185,6 +185,17 @@ told where it does work (`` `/ask` only works in #bots here ``).
   channel, or channel rules can't apply).
 - Settings key on `ctx.guild_id`, so they also apply when someone uses the user-installed app in that server.
 
+## /blacktier (free AI deals)
+
+`/blacktier [kind] [search]` lists offers from free.blep.wtf (Black Tier). The site's
+`/api/cli` returns 500, so `extra_tools.parse_blacktier` reads the server-rendered
+`.ledger article` cards (vendor, plan, catch, amount, status `Forever`/`Window`/`Trial`)
+and the "Standing list <date>" stamp. Results are cached `BLACKTIER_CACHE_SECONDS` (15 min).
+`kind` maps to statuses via `BLACKTIER_KINDS` in main.py (default: limited-time = Window +
+Trial). Lists longer than `BLACKTIER_PER_PAGE` get `BlacktierPages` prev/next buttons,
+usable only by the invoker. If the site's markup changes, the parser raises a ToolError
+and the command says so.
+
 ## Persistent memory
 
 `memory_store.MemoryStore` (`memory.db`). Off by default. Owner toggles it with
@@ -198,7 +209,29 @@ and the model gets `save_memory` / `forget_memory` tools and a block of saved fa
   OpenRouter. Everyone else gets Cloudflare Workers AI (daily free allowance), then Pollinations as backup.
 - `generate_video`: supporters only, OpenRouter (`PREMIUM_VIDEO_USES`).
 - Images made or seen in a reply are kept per user (`remember_image`, `image_store`) so later
-  turns can `view_image("img1")`.
+  turns can `view_image("img1")`. Uploaded attachments are stored as bytes plus their CDN url
+  (`remember_image(..., url=)`, read back with `image_public_url`).
+
+## Reverse image search
+
+`reverse_image_search(image)` (main.py) resolves an image name or url to a **public** url
+(generated images have none, so they can't be searched) and calls
+`extra_tools.reverse_image_lookup`. That runs, in parallel:
+
+- the **Google chain** (`GOOGLE_CHAIN`), walked in order until a step finds something, so free
+  quotas are only spent when needed: Google Lens via SerpApi (`SERPAPI_API_KEY`), Google Lens via
+  SearchApi.io (`SEARCHAPI_API_KEY`), then SerpApi's `google_reverse_image` engine. Steps without
+  their key are skipped. `_serp_lines` parses all of them (knowledge graph, best guess,
+  `visual_matches` / `image_results`, related searches).
+- SauceNAO (only with `SAUCENAO_API_KEY`, art/anime sources, matches under 70% dropped).
+- trace.moe (keyless, anime screenshots, under 90% dropped, its errors are only logged).
+
+Every result ends with Google Lens / Yandex / Bing / TinEye links the user can open.
+There is no keyless general photo backend: those engines have no public API, and scraping them
+would mean spoofing browsers, which the conventions forbid. iqdb.org and Danbooru's IQDB were
+checked and refuse bots / need a login. The owner wants recognition from public search APIs
+only, not cloud AI models (the AI stays local). Failures of keyed backends print only the
+exception type, because the request url carries the key.
 
 ## Environment variables (`.env`)
 
@@ -214,6 +247,9 @@ and the model gets `save_memory` / `forget_memory` tools and a block of saved fa
 | `DISABLE_DDG` | skip DuckDuckGo entirely (flagged IP) |
 | `WEB_SEARCH_REGION` | DDG region, default `us-en` |
 | `FIRECRAWL_API_KEY`, `TAVILY_API_KEY` | optional keys for those backends |
+| `SERPAPI_API_KEY` | Google Lens + Google reverse image search via SerpApi (optional, free tier) |
+| `SEARCHAPI_API_KEY` | Google Lens via SearchApi.io, fallback for SerpApi (optional, free tier) |
+| `SAUCENAO_API_KEY` | SauceNAO reverse image search for art/anime (optional, free key) |
 | `WHISPER_MODEL`, `WHISPER_DEVICE`, `VOICE_SPEECH_RMS` | voice listening tuning |
 | `wavelink_password` | unfinished music feature |
 
@@ -239,6 +275,9 @@ and the model gets `save_memory` / `forget_memory` tools and a block of saved fa
 
 Newest first. One line per change: date, what, where.
 
+- 2026-12-03: Reverse image search fallbacks: `GOOGLE_CHAIN` in extra_tools.py (SerpApi Lens, SearchApi.io Lens, SerpApi Google reverse image), shared `_serp_lines` parser. New optional `SEARCHAPI_API_KEY`.
+- 2026-12-03: Added `reverse_image_search` tool (main.py) and `reverse_image_lookup` (extra_tools.py: SerpApi Google Lens, SauceNAO, trace.moe, plus engine links). Attachments now keep their CDN url. System prompt points "where is this from" questions at it.
+- 2026-11-28: Added `/blacktier` (free AI deals from free.blep.wtf): `blacktier_offers` / `parse_blacktier` in extra_tools.py, command and `BlacktierPages` in main.py.
 - 2026-11-16: `/public_server` channel rules: limit all of MeowBot, a command, or a feature to chosen channels (`ChannelRulesView`, `server_config` channel rules).
 - 2026-11-16: Added `/public_server` (server owner setup menu), `server_config.py`, the global command check and `on_application_command_error`. `server_config.db` gitignored.
 - 2026-11-16: "Describe this user" now sees badges, server tag, profile decorations, roles, boosting, permissions, devices and full activities (`profile_facts` in main.py). Prompt updated to use them.
