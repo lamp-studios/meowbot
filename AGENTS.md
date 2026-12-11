@@ -275,6 +275,8 @@ exception type, because the request url carries the key.
 
 Newest first. One line per change: date, what, where.
 
+- 2026-12-11: Pinging or replying to the bot with only an image (no text) now answers about the image instead of "you didnt say anything" (`on_message` in main.py).
+
 - 2026-12-03: Reverse image search fallbacks: `GOOGLE_CHAIN` in extra_tools.py (SerpApi Lens, SearchApi.io Lens, SerpApi Google reverse image), shared `_serp_lines` parser. New optional `SEARCHAPI_API_KEY`.
 - 2026-12-03: Added `reverse_image_search` tool (main.py) and `reverse_image_lookup` (extra_tools.py: SerpApi Google Lens, SauceNAO, trace.moe, plus engine links). Attachments now keep their CDN url. System prompt points "where is this from" questions at it.
 - 2026-11-28: Added `/blacktier` (free AI deals from free.blep.wtf): `blacktier_offers` / `parse_blacktier` in extra_tools.py, command and `BlacktierPages` in main.py.

@@ -1946,8 +1946,13 @@ async def on_message(message: discord.Message):
             prompt = content[len(ping):].strip()
             break
 
+    # an image on its own is still something to react to, so only bail when there's
+    # neither text nor a picture
+    has_image = any((a.content_type or "").startswith("image/") for a in message.attachments)
     if not prompt:
-        return await message.reply("you didnt say anything lil bro")
+        if not has_image:
+            return await message.reply("you didnt say anything lil bro")
+        prompt = "(sent an image with no text)"
 
     if len(prompt) > MAX_PROMPT_CHARS and not is_bot_owner(message.author):
         return await message.reply(
